@@ -92,20 +92,40 @@ NSString * kWOCommandResponseReceived = @"kWOCommandResponseReceived";
     return returnCode;
 }
 
--(BOOL)updateRange:(char)range
+// Returns nil if the range is not one with a known maximum
+-(NSNumber *)maxValueForRange:(char)range
 {
-    if(range == '0') {
-    } else if(range == '1' || range == 'L') {
-        self.displayModel.forwardMaxValue = [NSNumber numberWithFloat:1.4];
+    if(range == '1' || range == 'L') {
+        return [NSNumber numberWithFloat:1.4];
     } else if(range == '2' || range == 'M') {
-        self.displayModel.forwardMaxValue = [NSNumber numberWithFloat:14];
+        return [NSNumber numberWithFloat:14];
     } else if(range == '3' || range == 'H') {
-        self.displayModel.forwardMaxValue = [NSNumber numberWithFloat:140];
-    } else {
-        return false;
+        return [NSNumber numberWithFloat:140];
     }
 
-    return true;
+    return nil;
+}
+
+-(BOOL)updateForwardRange:(char)range
+{
+    NSNumber * maxValue = [self maxValueForRange:range];
+
+    if(maxValue) {
+        self.displayModel.forwardMaxValue = maxValue;
+    }
+
+    return maxValue || range == '0';
+}
+
+-(BOOL)updateReverseRange:(char)range
+{
+    NSNumber * maxValue = [self maxValueForRange:range];
+
+    if(maxValue) {
+        self.displayModel.reverseMaxValue = maxValue;
+    }
+
+    return maxValue || range == '0';
 }
 
 -(int)averageOrPeak:(char)c
@@ -136,7 +156,7 @@ NSString * kWOCommandResponseReceived = @"kWOCommandResponseReceived";
 
     char range = [response characterAtIndex:1];
 
-    return [self updateRange:range];
+    return [self updateForwardRange:range];
 
     return true;
 }
@@ -156,7 +176,7 @@ NSString * kWOCommandResponseReceived = @"kWOCommandResponseReceived";
 
     char range = [response characterAtIndex:1];
 
-    return [self updateRange:range];
+    return [self updateForwardRange:range];
 
     return true;
 }
@@ -167,7 +187,7 @@ NSString * kWOCommandResponseReceived = @"kWOCommandResponseReceived";
 
     char range = [response characterAtIndex:1];
 
-    return [self updateRange:range];
+    return [self updateReverseRange:range];
 
     return true;
 }

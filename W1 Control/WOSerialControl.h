@@ -8,6 +8,7 @@
 
 #import <Foundation/Foundation.h>
 #include <termios.h>
+#include <IOKit/IOKitLib.h>
 
 typedef enum _WOSerialControlState {
     WOSerialControlScanning = -2,
@@ -30,6 +31,10 @@ extern NSString * kWOSerialControlScanningNotification;
 
     NSMutableString * _commandResponse;
     NSMutableArray * _serialPortList;
+
+    IONotificationPortRef _portNotifications;
+    io_iterator_t _portsAddedIterator;
+    io_iterator_t _portsRemovedIterator;
 }
 @property (nonatomic, copy) NSString * serialPort;
 @property (nonatomic, assign) WOSerialControlState serialControlState;

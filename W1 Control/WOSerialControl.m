@@ -37,6 +37,7 @@ NSString * kWOSerialControlScanningNotification = @"kWOSerialControlScanningNoti
     _commandQueue = [NSMutableArray arrayWithCapacity:10];
 
     [self setDisconnectedStatus];
+    [self startWatchingSerialPorts];
 
     self.serialPort = [[NSUserDefaults standardUserDefaults] objectForKey:kSerialPort];
 
@@ -49,7 +50,9 @@ NSString * kWOSerialControlScanningNotification = @"kWOSerialControlScanningNoti
 
 -(void)dealloc
 {
-    [[NSUserDefaults standardUserDefaults] setObject:self.serialPort forKey:kSerialPort];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [self stopWatchingSerialPorts];
+    [self closeSerialPort];
 }
 
 #pragma mark Misc
@@ -121,14 +124,22 @@ NSString * kWOSerialControlScanningNotification = @"kWOSerialControlScanningNoti
 
 #pragma mark Scan for W1 Devices
 
--(void)gotTestResponse
+-(void)gotTestResponse:(NSString *)response
 {
     [self flushCommandQueue];
     [self setConnectedStatus];
+    [self dispatchResponse:response];
+}
+
+-(void)cancelCheckNextSerialPort
+{
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(_checkNextSerialPort) object:nil];
 }
 
 -(void)checkNextSerialPort
 {
+    // Only one check may be pending, otherwise a second one closes the port the first is still probing
+    [self cancelCheckNextSerialPort];
     [self performSelector:@selector(_checkNextSerialPort) withObject:nil afterDelay:0];
 }
 
@@ -157,6 +168,8 @@ NSString * kWOSerialControlScanningNotification = @"kWOSerialControlScanningNoti
         [self sendCommand:@"V"];
         [_serialHandle waitForDataInBackgroundAndNotify];
     } else {
+        // Forget the port so it can be selected again once it is available
+        self.serialPort = nil;
         [self checkNextSerialPort];
     }
 }
@@ -181,6 +194,7 @@ NSString * kWOSerialControlScanningNotification = @"kWOSerialControlScanningNoti
 {
     self.serialControlState = WOSerialControlIdle;
     [self flushCommandQueue];
+    [[NSUserDefaults standardUserDefaults] setObject:self.serialPort forKey:kSerialPort];
     [[NSNotificationCenter defaultCenter] postNotificationName:kWOSerialControlConnectedNotification object:nil];
 }
 
@@ -222,8 +236,15 @@ NSString * kWOSerialControlScanningNotification = @"kWOSerialControlScanningNoti
     return true;
 }
 
+-(void)cancelResponseTimeout
+{
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(gotNoResponse) object:nil];
+}
+
 -(BOOL)closeSerialPort
 {
+    // A timeout belongs to the port being closed, don't let it fire on the next one
+    [self cancelResponseTimeout];
     [self flushCommandQueue];
     if(_serialDescriptor || _serialHandle) {
         close(_serialDescriptor);
@@ -291,47 +312,56 @@ NSString * kWOSerialControlScanningNotification = @"kWOSerialControlScanningNoti
 
     [self performSelector:@selector(gotNoResponse) withObject:nil afterDelay:RESPONSE_TIMEOUT];
 
-    [_serialHandle writeData:[command dataUsingEncoding:NSUTF8StringEncoding]];
+    @try {
+        [_serialHandle writeData:[command dataUsingEncoding:NSUTF8StringEncoding]];
+    }
+    @catch(NSException * e) {
+        // The pending response timeout will handle the disconnect
+        WOLog(WOLOG_ERROR, @"write to %@ failed, %@\n", self.serialPort, [e description]);
+        return false;
+    }
 
     return true;
 }
 
--(NSString *)readResponse
+// Returns false if nothing could be read, either because there is no data yet or the port is gone
+-(BOOL)readAvailableData
 {
-    if(nil == _serialHandle) {
-        _commandResponse = nil;
-        return nil;
+    char buffer[256];
+    ssize_t bytesRead = read(_serialDescriptor, buffer, sizeof(buffer));
+
+    if(bytesRead < 0 && (errno == EAGAIN || errno == EINTR)) {
+        return false;
+    }
+
+    if(bytesRead <= 0) {
+        WOLog(WOLOG_ERROR, @"read from %@ returned %zd, %s\n", self.serialPort, bytesRead, bytesRead < 0 ? strerror(errno) : "end of file");
+        [self connectionLost];
+        return false;
     }
 
     if(nil == _commandResponse) {
         _commandResponse = [[NSMutableString alloc] initWithCapacity:100];
     }
 
-    NSData * newData = nil;
+    // Latin-1 accepts any byte, so line noise can't make the conversion fail
+    [_commandResponse appendString:[[NSString alloc] initWithBytes:buffer length:bytesRead encoding:NSISOLatin1StringEncoding]];
 
-    while(nil == newData) {
+    return true;
+}
 
-        @try {
-            newData = [_serialHandle availableData];
-            if([newData length]) {
-                [_commandResponse appendString:[[NSString alloc] initWithData:newData encoding:NSUTF8StringEncoding]];
-            }
-        }
-        @catch(NSException * e) {
-            WOLog(WOLOG_ANNOY,@"Got exception [%@]\n",[e description]);
-        }
-    }
+// Removes and returns the next complete response, or nil if there isn't one yet
+-(NSString *)nextResponse
+{
+    NSRange r;
 
-    if([_commandResponse containsString:@";"]) {
-        NSRange r = [_commandResponse rangeOfString:@";"];
-        NSString * response = [_commandResponse substringToIndex:r.location+1];
-        r.length = r.location+1;
-        r.location = 0;
-        [_commandResponse deleteCharactersInRange:r];
+    while(_commandResponse && (r = [_commandResponse rangeOfString:@";"]).location != NSNotFound) {
+        NSRange responseRange = NSMakeRange(0, r.location + 1);
+        NSString * response = [_commandResponse substringWithRange:responseRange];
+        [_commandResponse deleteCharactersInRange:responseRange];
 
         // No W1 response is less than three characters
         if([response length] >= 3) {
-            [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(gotNoResponse) object:nil];
             return response;
         }
     }
@@ -339,26 +369,53 @@ NSString * kWOSerialControlScanningNotification = @"kWOSerialControlScanningNoti
     return nil;
 }
 
+// The W1 answers V with its firmware version as Vn.nn; such as V1.23;
+-(BOOL)isVersionResponse:(NSString *)response
+{
+    return [response rangeOfString:@"\\AV[0-9]\\.[0-9]{2};\\z" options:NSRegularExpressionSearch].location != NSNotFound;
+}
+
 -(void)dataAvailable:(NSNotification *)dataNotification
 {
-    NSString * response = [self readResponse];
-
-    if(response) {
-        if(self.serialControlState == WOSerialControlScanning) {
-            [self gotTestResponse];
-        } else {
-            [self dispatchResponse:response];
-            self.serialControlState = WOSerialControlIdle;
-            [self sendNextCommand];
-        }
-    } else {
-        [_serialHandle waitForDataInBackgroundAndNotify];
+    // Ignore late notifications from a port that has since been closed
+    if(nil == _serialHandle || [dataNotification object] != _serialHandle) {
+        return;
     }
+
+    if([self readAvailableData]) {
+        NSString * response;
+
+        while((response = [self nextResponse])) {
+            if(self.serialControlState != WOSerialControlScanning) {
+                [self cancelResponseTimeout];
+                [self dispatchResponse:response];
+                self.serialControlState = WOSerialControlIdle;
+                [self sendNextCommand];
+                return;
+            }
+
+            if([self isVersionResponse:response]) {
+                [self cancelResponseTimeout];
+                [self gotTestResponse:response];
+                return;
+            }
+
+            // Another device, or a late reply to an earlier command. Keep listening until the timeout.
+            WOLog(WOLOG_STATUS, @"ignoring %@ from %@ while looking for a W1\n", response, self.serialPort);
+        }
+    }
+
+    [_serialHandle waitForDataInBackgroundAndNotify];
 }
 
 -(void)gotNoResponse
 {
     WOLog(WOLOG_ANNOY, @"received no response from %@ after %d seconds\n", self.serialPort, RESPONSE_TIMEOUT);
+    [self connectionLost];
+}
+
+-(void)connectionLost
+{
     self.serialPort = nil;
     [self closeSerialPort];
     if(self.serialControlState == WOSerialControlScanning) {
@@ -370,24 +427,108 @@ NSString * kWOSerialControlScanningNotification = @"kWOSerialControlScanningNoti
 
 #pragma mark Serial Port Lister
 
+static void releaseAllObjects(io_iterator_t iterator)
+{
+    io_object_t object;
+
+    while((object = IOIteratorNext(iterator))) {
+        IOObjectRelease(object);
+    }
+}
+
+static void serialPortsChangedCallback(void * refcon, io_iterator_t iterator)
+{
+    // The iterator has to be emptied before it will notify again
+    releaseAllObjects(iterator);
+    [(__bridge WOSerialControl *)refcon serialPortsChanged];
+}
+
+-(void)serialPortsChanged
+{
+    [self willChangeValueForKey:@"serialPortList"];
+    [self didChangeValueForKey:@"serialPortList"];
+}
+
+-(CFMutableDictionaryRef)createSerialMatchingDictionary CF_RETURNS_RETAINED
+{
+    CFMutableDictionaryRef classesToMatch = IOServiceMatching(kIOSerialBSDServiceValue);
+
+    if(classesToMatch) {
+        CFDictionarySetValue(classesToMatch, CFSTR(kIOSerialBSDTypeKey),
+                             CFSTR(kIOSerialBSDRS232Type));
+    }
+
+    return classesToMatch;
+}
+
+-(io_iterator_t)watchForSerialPorts:(const io_name_t)notificationType
+{
+    CFMutableDictionaryRef classesToMatch = [self createSerialMatchingDictionary];
+    io_iterator_t iterator = IO_OBJECT_NULL;
+
+    if(NULL == classesToMatch) {
+        return IO_OBJECT_NULL;
+    }
+
+    // Consumes the reference to classesToMatch
+    kern_return_t kernResult = IOServiceAddMatchingNotification(_portNotifications, notificationType, classesToMatch,
+                                                                serialPortsChangedCallback, (__bridge void *)self, &iterator);
+
+    if(kernResult != KERN_SUCCESS) {
+        WOLog(WOLOG_ERROR, @"unable to watch for serial port changes, %d\n", kernResult);
+        return IO_OBJECT_NULL;
+    }
+
+    releaseAllObjects(iterator);
+
+    return iterator;
+}
+
+-(void)startWatchingSerialPorts
+{
+    _portNotifications = IONotificationPortCreate(kIOMainPortDefault);
+
+    if(NULL == _portNotifications) {
+        return;
+    }
+
+    // Default mode only, so the port menu doesn't change while it is open
+    CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(_portNotifications), kCFRunLoopDefaultMode);
+
+    _portsAddedIterator = [self watchForSerialPorts:kIOFirstMatchNotification];
+    _portsRemovedIterator = [self watchForSerialPorts:kIOTerminatedNotification];
+}
+
+-(void)stopWatchingSerialPorts
+{
+    if(_portsAddedIterator) {
+        IOObjectRelease(_portsAddedIterator);
+        _portsAddedIterator = IO_OBJECT_NULL;
+    }
+
+    if(_portsRemovedIterator) {
+        IOObjectRelease(_portsRemovedIterator);
+        _portsRemovedIterator = IO_OBJECT_NULL;
+    }
+
+    if(_portNotifications) {
+        IONotificationPortDestroy(_portNotifications);
+        _portNotifications = NULL;
+    }
+}
+
 -(kern_return_t)createSerialIterator:(io_iterator_t *)serialIterator
 {
-    kern_return_t kernResult;
-    mach_port_t masterPort;
-    CFMutableDictionaryRef classesToMatch;
+    *serialIterator = IO_OBJECT_NULL;
 
-    if((kernResult = IOMasterPort(MACH_PORT_NULL, &masterPort)) != KERN_SUCCESS) {
-        return kernResult;
+    CFMutableDictionaryRef classesToMatch = [self createSerialMatchingDictionary];
+
+    if(NULL == classesToMatch) {
+        return KERN_FAILURE;
     }
-    if((classesToMatch = IOServiceMatching(kIOSerialBSDServiceValue)) == NULL) {
-        return kernResult;
-    }
-    CFDictionarySetValue(classesToMatch, CFSTR(kIOSerialBSDTypeKey),
-                         CFSTR(kIOSerialBSDRS232Type));
-    kernResult = IOServiceGetMatchingServices(masterPort, classesToMatch, serialIterator);
-    if(kernResult != KERN_SUCCESS) {
-    }
-    return kernResult;
+
+    // Consumes the reference to classesToMatch
+    return IOServiceGetMatchingServices(kIOMainPortDefault, classesToMatch, serialIterator);
 }
 
 -(NSString *)getRegistryString:(io_object_t)sObj withPropName:(const char *)propName
@@ -423,7 +564,10 @@ NSString * kWOSerialControlScanningNotification = @"kWOSerialControlScanningNoti
         if(device) {
             [array addObject:device];
         }
+        IOObjectRelease(theObject);
     }
+
+    IOObjectRelease(theSerialIterator);
 
     return array;
 }

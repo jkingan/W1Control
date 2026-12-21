@@ -14,6 +14,9 @@
 #define WODisplayModelAverage 0
 #define WODisplayModelPEP     1
 
+// Reported when all power is reflected and the real SWR is infinite
+#define MAX_SWR 99.9f
+
 @implementation WODisplayModel
 
 static NSString * kAutomaticRanging = @"automaticRanging";
@@ -44,6 +47,13 @@ static NSString * kUpdateInterval = @"updateInterval";
 
     self.connectedImage = [NSImage imageNamed:@"Disconnected"];
     return self;
+}
+
+-(void)dealloc
+{
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [[NSUserDefaults standardUserDefaults] removeObserver:self forKeyPath:kAutomaticRanging];
+    [[NSUserDefaults standardUserDefaults] removeObserver:self forKeyPath:kUpdateIntervalIndex];
 }
 
 -(void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSString *, id> *)change context:(void *)context
@@ -92,6 +102,7 @@ static NSString * kUpdateInterval = @"updateInterval";
 -(void)setScanningMode:(NSNotification *)notification
 {
     self.isConnected = NO;
+    [self cancelUpdateDisplay];
     self.connectedImage = [NSImage imageNamed:@"Scanning"];
 }
 
@@ -152,7 +163,7 @@ static NSString * kUpdateInterval = @"updateInterval";
 
 -(NSString *)forwardMidLabel
 {
-    return [self wattLabel:[NSNumber numberWithInt:([self.forwardMaxValue intValue] - [self.forwardMinValue intValue]) / 2]];
+    return [self wattLabel:[NSNumber numberWithFloat:(_forwardMinValue + _forwardMaxValue) / 2]];
 }
 
 -(NSString *)forwardMaxLabel
@@ -290,7 +301,7 @@ static NSString * kUpdateInterval = @"updateInterval";
 
 -(NSString *)reverseMidLabel
 {
-    return [self wattLabel:[NSNumber numberWithInt:([self.reverseMaxValue intValue] - [self.reverseMinValue intValue]) / 2]];
+    return [self wattLabel:[NSNumber numberWithFloat:(_reverseMinValue + _reverseMaxValue) / 2]];
 }
 
 -(NSString *)reverseMaxLabel
@@ -328,8 +339,12 @@ static NSString * kUpdateInterval = @"updateInterval";
 {
     float swr = [self.swrValue floatValue];
 
-    if(swr < 1.0 || swr != swr) {
+    if(swr < 1.0) {
         return @"N/A";
+    }
+
+    if(swr >= MAX_SWR) {
+        return [NSString stringWithFormat:@">%.01f", MAX_SWR];
     }
 
     return [NSString stringWithFormat:@"%.01f", swr];
@@ -359,14 +374,18 @@ static NSString * kUpdateInterval = @"updateInterval";
     float forward = [self.forwardValue floatValue];
     float reverse = [self.reverseValue floatValue];
 
-    float rho = sqrtf(reverse / forward);
-    float swr = (1 + rho) / (1 - rho);
-
-    if(swr < 1.0) {
-        swr = 0;
+    // No SWR without forward power, or when the readings are inconsistent
+    if(forward <= 0 || reverse < 0 || reverse > forward) {
+        return @0.0f;
     }
 
-    return [NSNumber numberWithFloat:swr];
+    float rho = sqrtf(reverse / forward);
+
+    if(rho >= 1) {
+        return [NSNumber numberWithFloat:MAX_SWR];
+    }
+
+    return [NSNumber numberWithFloat:fminf((1 + rho) / (1 - rho), MAX_SWR)];
 }
 
 -(void)swrChanged
